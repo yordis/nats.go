@@ -145,6 +145,9 @@ var (
 	ErrNkeyButNoSigCB                = errors.New("nats: nkey defined without a signature handler")
 	ErrNoUserCB                      = errors.New("nats: user callback not defined")
 	ErrNkeyAndUser                   = errors.New("nats: user callback and nkey defined")
+	ErrJWTRefreshNotSupported        = errors.New("nats: JWT refresh is not supported on this connection")
+	ErrJWTRefreshPending             = errors.New("nats: JWT refresh already in progress")
+	ErrJWTRefreshUnconfirmed         = errors.New("nats: JWT refresh acknowledgement missing")
 	ErrNkeysNotSupported             = errors.New("nats: nkeys not supported by the server")
 	ErrStaleConnection               = errors.New("nats: " + STALE_CONNECTION)
 	ErrTokenAlreadySet               = errors.New("nats: token and token handler both set")
@@ -669,6 +672,11 @@ type Conn struct {
 	br      *natsReader
 	fch     chan struct{}
 	info    ServerInfo
+
+	refreshNonce    string
+	connectInfoSeen bool
+	refresh         *credentialRefresh
+
 	// subsMu protects subs, ssid and the sid of every Subscription in subs,
 	// so that a subscription and the id it is registered under always stay
 	// in sync.
@@ -1072,6 +1080,8 @@ func (s Server) clone() Server {
 
 // ServerInfo represents the information about the server that is sent in the INFO protocol message.
 type ServerInfo struct {
+	JWTRefresh   bool     `json:"jwt_refresh,omitempty"`
+	ConnectInfo  bool     `json:"connect_info,omitempty"`
 	ID           string   `json:"server_id"`
 	Name         string   `json:"server_name"`
 	Proto        int      `json:"proto"`
@@ -1129,6 +1139,7 @@ type connectInfo struct {
 	Echo         bool   `json:"echo"`
 	Headers      bool   `json:"headers"`
 	NoResponders bool   `json:"no_responders"`
+	JWTRefresh   bool   `json:"jwt_refresh,omitempty"`
 }
 
 // MsgHandler is a callback function that processes messages delivered to
@@ -3106,6 +3117,8 @@ func (nc *Conn) processExpectedInfo() error {
 		return err
 	}
 
+	nc.refreshNonce = nc.info.Nonce
+	nc.connectInfoSeen = false
 	if nc.Opts.Nkey != "" && nc.info.Nonce == "" {
 		return ErrNkeysNotSupported
 	}
@@ -3131,9 +3144,11 @@ func (nc *Conn) sendProto(proto string) {
 // Generate a connect protocol message, issuing user/password if
 // applicable. The lock is assumed to be held upon entering.
 func (nc *Conn) connectProto() (string, error) {
-	o := nc.Opts
+	return buildConnectProto(nc.Opts, nc.current.URL.User, nc.info, false)
+}
+
+func buildConnectProto(o Options, u *url.Userinfo, info ServerInfo, refresh bool) (string, error) {
 	var nkey, sig, user, pass, token, ujwt string
-	u := nc.current.URL.User
 	if u != nil {
 		// if no password, assume username is authToken
 		if _, ok := u.Password(); !ok {
@@ -3149,11 +3164,11 @@ func (nc *Conn) connectProto() (string, error) {
 		token = o.Token
 		nkey = o.Nkey
 
-		if nc.Opts.UserInfo != nil {
+		if o.UserInfo != nil {
 			if user != _EMPTY_ || pass != _EMPTY_ {
 				return _EMPTY_, ErrUserInfoAlreadySet
 			}
-			user, pass = nc.Opts.UserInfo()
+			user, pass = o.UserInfo()
 		}
 	}
 
@@ -3169,6 +3184,9 @@ func (nc *Conn) connectProto() (string, error) {
 		}
 	}
 
+	if refresh && ujwt == _EMPTY_ {
+		return _EMPTY_, ErrJWTRefreshNotSupported
+	}
 	if ujwt != _EMPTY_ || nkey != _EMPTY_ {
 		if o.SignatureCB == nil {
 			if ujwt == _EMPTY_ {
@@ -3176,25 +3194,25 @@ func (nc *Conn) connectProto() (string, error) {
 			}
 			return _EMPTY_, ErrUserButNoSigCB
 		}
-		sigraw, err := o.SignatureCB([]byte(nc.info.Nonce))
+		sigraw, err := o.SignatureCB([]byte(info.Nonce))
 		if err != nil {
 			return _EMPTY_, fmt.Errorf("error signing nonce: %w", err)
 		}
 		sig = base64.RawURLEncoding.EncodeToString(sigraw)
 	}
 
-	if nc.Opts.TokenHandler != nil {
+	if o.TokenHandler != nil {
 		if token != _EMPTY_ {
 			return _EMPTY_, ErrTokenAlreadySet
 		}
-		token = nc.Opts.TokenHandler()
+		token = o.TokenHandler()
 	}
 
 	// If our server does not support headers then we can't do them or no responders.
-	hdrs := nc.info.Headers
+	hdrs := info.Headers
 	cinfo := connectInfo{
 		o.Verbose, o.Pedantic, ujwt, nkey, sig, user, pass, token,
-		o.Secure, o.Name, LangString, Version, clientProtoInfo, !o.NoEcho, hdrs, hdrs,
+		o.Secure, o.Name, LangString, Version, clientProtoInfo, !o.NoEcho, hdrs, hdrs, refresh,
 	}
 
 	b, err := json.Marshal(cinfo)
@@ -3203,7 +3221,7 @@ func (nc *Conn) connectProto() (string, error) {
 	}
 
 	// Check if NoEcho is set and we have a server that supports it.
-	if o.NoEcho && nc.info.Proto < 1 {
+	if o.NoEcho && info.Proto < 1 {
 		return _EMPTY_, ErrNoEchoNotSupported
 	}
 
@@ -4161,6 +4179,7 @@ func (sub *Subscription) releaseReserved(m *Msg) {
 
 var (
 	permissionsRe      = regexp.MustCompile(`Subscription to "(\S+)"`)
+	permissionsSIDRe   = regexp.MustCompile(`\(sid "([0-9]+)"\)$`)
 	permissionsQueueRe = regexp.MustCompile(`using queue "(\S+)"`)
 )
 
@@ -4182,18 +4201,29 @@ func (nc *Conn) processTransientError(err error) {
 				q = queueMatches[1]
 			}
 			subject := matches[1]
-			nc.subsMu.RLock()
-			for _, sub := range nc.subs {
-				if sub.Subject == subject && sub.Queue == q && sub.permissionsErr == nil {
-					sub.mu.Lock()
-					if sub.errCh != nil {
-						sub.errCh <- err
-					}
-					sub.permissionsErr = err
-					sub.mu.Unlock()
+			// Refresh reports the exact SID the server has already removed.
+			if sid := permissionsSIDRe.FindStringSubmatch(err.Error()); nc.refresh != nil && nc.refresh.pong != nil && len(sid) == 2 {
+				id, _ := strconv.ParseInt(sid[1], 10, 64)
+				nc.subsMu.RLock()
+				removed := nc.subs[id]
+				nc.subsMu.RUnlock()
+				if removed != nil && removed.Subject == subject && removed.Queue == q {
+					nc.removeSub(removed)
 				}
+			} else {
+				nc.subsMu.RLock()
+				for _, sub := range nc.subs {
+					if sub.Subject == subject && sub.Queue == q && sub.permissionsErr == nil {
+						sub.mu.Lock()
+						if sub.errCh != nil {
+							sub.errCh <- err
+						}
+						sub.permissionsErr = err
+						sub.mu.Unlock()
+					}
+				}
+				nc.subsMu.RUnlock()
 			}
-			nc.subsMu.RUnlock()
 		}
 	}
 	if asyncErrorCB := nc.Opts.AsyncErrorCB; asyncErrorCB != nil {
@@ -4288,6 +4318,9 @@ func (nc *Conn) processPong() {
 	if len(nc.pongs) > 0 {
 		ch = nc.pongs[0]
 		nc.pongs = append(nc.pongs[:0], nc.pongs[1:]...)
+	}
+	if r := nc.refresh; r != nil && ch != nil && ch == r.pong {
+		nc.refresh = nil
 	}
 	nc.pout = 0
 	nc.mu.Unlock()
@@ -4400,9 +4433,13 @@ func (nc *Conn) processAsyncInfo(info []byte) {
 	nc.mu.Lock()
 	remoteAcc, isSysAcc := nc.info.RemoteAccount, nc.info.IsSystemAccount
 	// Ignore errors, we will simply not update the server pool...
-	nc.processInfo(string(info))
-	// Only the INFO following the first PONG carries the account; later
-	// ones (cluster topology, lame duck mode) must not clear it.
+	if len(info) != 0 && nc.processInfo(string(info)) == nil && nc.info.ConnectInfo {
+		if r := nc.refresh; nc.connectInfoSeen && r != nil && r.pong != nil {
+			r.ack = true
+		}
+		nc.connectInfoSeen = true
+	}
+	// Topology and lame duck notifications omit the account.
 	if nc.info.RemoteAccount == _EMPTY_ {
 		nc.info.RemoteAccount, nc.info.IsSystemAccount = remoteAcc, isSysAcc
 	}
@@ -6215,6 +6252,7 @@ func (nc *Conn) resendSubscriptions() {
 // This will clear any pending flush calls and release pending calls.
 // Lock is assumed to be held by the caller.
 func (nc *Conn) clearPendingFlushCalls() {
+	nc.refresh = nil
 	// Clear any queued pongs, e.g. pending flush calls.
 	for _, ch := range nc.pongs {
 		if ch != nil {

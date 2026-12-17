@@ -14,6 +14,7 @@
 package test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,7 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 	testservice "github.com/synadia-io/orbit.go/ntf-client"
 )
 
@@ -455,4 +459,141 @@ func TestUserInfoHandler(t *testing.T) {
 	status := nc.StatusChanged(nats.CONNECTED)
 	inst.ReloadServer(t, inst.Servers[0])
 	WaitOnChannel(t, status, nats.CONNECTED)
+}
+
+func TestJWTRefreshClientSDK(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	operator, err := nkeys.CreateOperator()
+	check(err)
+	operatorID, err := operator.PublicKey()
+	check(err)
+	account, err := nkeys.CreateAccount()
+	check(err)
+	accountID, err := account.PublicKey()
+	check(err)
+	accountJWT, err := jwt.NewAccountClaims(accountID).Encode(operator)
+	check(err)
+	resolver := &server.MemAccResolver{}
+	check(resolver.Store(accountID, accountJWT))
+	s, err := server.NewServer(&server.Options{
+		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		TrustedKeys: []string{operatorID}, AccountResolver: resolver,
+	})
+	check(err)
+	go s.Start()
+	t.Cleanup(s.Shutdown)
+	if !s.ReadyForConnections(5 * time.Second) {
+		t.Fatal("server did not start")
+	}
+
+	key, err := nkeys.CreateUser()
+	check(err)
+	user, err := key.PublicKey()
+	check(err)
+	var credentials atomic.Value
+	grant := func(maxPayload int64, subjects ...string) {
+		t.Helper()
+		claims := jwt.NewUserClaims(user)
+		claims.Sub.Allow.Add(subjects...)
+		claims.Limits.Payload = maxPayload
+		token, err := claims.Encode(account)
+		check(err)
+		credentials.Store(token)
+	}
+	grant(256, "room.a", "room.b")
+	providerErr := errors.New("credential provider unavailable")
+	var unavailable atomic.Bool
+	provider := func() (string, error) {
+		if unavailable.Load() {
+			return "", providerErr
+		}
+		return credentials.Load().(string), nil
+	}
+	errs := make(chan error, 8)
+	nc, err := nats.Connect(s.ClientURL(), nats.UserJWT(provider, key.Sign), nats.NoReconnect(),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { errs <- err }))
+	check(err)
+	t.Cleanup(nc.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cid, err := nc.GetClientID()
+	check(err)
+	inspect := func(subject string) server.SubDetail {
+		t.Helper()
+		conns, err := s.Connz(&server.ConnzOptions{CID: cid, SubscriptionsDetail: true})
+		check(err)
+		for _, c := range conns.Conns {
+			for _, sub := range c.SubsDetail {
+				if sub.Subject == subject {
+					return sub
+				}
+			}
+		}
+		t.Fatalf("missing subscription to %s on original connection", subject)
+		return server.SubDetail{}
+	}
+	deliver := func(sub *nats.Subscription, payload string) {
+		t.Helper()
+		check(nc.Publish(sub.Subject, []byte(payload)))
+		msg, err := sub.NextMsgWithContext(ctx)
+		check(err)
+		if msg.Sub != sub || string(msg.Data) != payload {
+			t.Fatal("unexpected subscription or payload")
+		}
+	}
+	a, err := nc.SubscribeSync("room.a")
+	check(err)
+	b, err := nc.SubscribeSync("room.b")
+	check(err)
+	check(nc.FlushWithContext(ctx))
+	deliver(a, "before")
+	deliver(b, "before")
+	unavailable.Store(true)
+	if err := nc.RefreshCredentials(ctx); !errors.Is(err, providerErr) {
+		t.Fatal("expected the local credential error")
+	}
+	unavailable.Store(false)
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	if err := nc.RefreshCredentials(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected cancellation before write")
+	}
+	deliver(a, "still authorized")
+	before := inspect("room.b")
+	grant(128, "room.b", "room.c")
+	check(nc.RefreshCredentials(ctx))
+	select {
+	case err := <-errs:
+		if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), "room.a") {
+			t.Fatal("expected a permission error for room.a")
+		}
+	case <-ctx.Done():
+		t.Fatal("missing subscription removal notification")
+	}
+	if a.IsValid() || !b.IsValid() || nc.NumSubscriptions() != 1 || nc.MaxPayload() != 128 {
+		t.Fatal("refresh did not preserve the allowed subscription and update the payload limit")
+	}
+	deliver(b, "retained")
+	after := inspect("room.b")
+	if before.Sid == "" || before.Sid != after.Sid || after.Msgs != before.Msgs+1 {
+		t.Fatal("server subscription was replayed")
+	}
+	check(nc.Publish("room.c", []byte("before subscription")))
+	check(nc.FlushWithContext(ctx))
+	c, err := nc.SubscribeSync("room.c")
+	check(err)
+	deliver(c, "added")
+	grant(64, "room.b", "room.c")
+	check(nc.RefreshCredentials(ctx))
+	deliver(b, "second refresh")
+	id, err := nc.GetClientID()
+	check(err)
+	if id != cid || nc.Stats().Reconnects != 0 || nc.MaxPayload() != 64 || nc.NumSubscriptions() != 2 {
+		t.Fatal("second refresh changed connection state or missed the new limit")
+	}
 }

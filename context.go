@@ -247,3 +247,90 @@ func (c *EncodedConn) RequestWithContext(ctx context.Context, subject string, v 
 
 	return nil
 }
+
+type credentialRefresh struct {
+	pong chan struct{}
+	ack  bool
+}
+
+// RefreshCredentials re-authenticates the current connection without reconnecting.
+// A timeout after sending CONNECT leaves the outcome unknown.
+func (nc *Conn) RefreshCredentials(ctx context.Context) error {
+	if nc == nil {
+		return ErrInvalidConnection
+	}
+	if ctx == nil {
+		return ErrInvalidContext
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	nc.mu.Lock()
+	switch {
+	case nc.isClosed():
+		nc.mu.Unlock()
+		return ErrConnectionClosed
+	case nc.isDraining():
+		nc.mu.Unlock()
+		return ErrConnectionDraining
+	case nc.status != CONNECTED:
+		nc.mu.Unlock()
+		return ErrDisconnected
+	case !nc.info.JWTRefresh || nc.info.Proto < clientProtoInfo || nc.Opts.UserJWT == nil:
+		nc.mu.Unlock()
+		return ErrJWTRefreshNotSupported
+	case nc.refresh != nil:
+		nc.mu.Unlock()
+		return ErrJWTRefreshPending
+	}
+	r := &credentialRefresh{}
+	nc.refresh = r
+	opts, u, info := nc.Opts, nc.current.URL.User, nc.info
+	info.Nonce = nc.refreshNonce
+	nc.mu.Unlock()
+
+	// Credential callbacks may block. Recheck the physical connection before writing.
+	proto, err := buildConnectProto(opts, u, info, true)
+	nc.mu.Lock()
+	if nc.refresh != r {
+		nc.mu.Unlock()
+		return ErrDisconnected
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && (nc.status != CONNECTED || !nc.info.JWTRefresh) {
+		err = ErrDisconnected
+	}
+	if err != nil {
+		nc.refresh = nil
+		nc.mu.Unlock()
+		return err
+	}
+	r.pong = make(chan struct{}, 1)
+	nc.pongs = append(nc.pongs, r.pong)
+	if err = nc.bw.appendString(proto + pingProto); err == nil {
+		err = nc.bw.flush()
+	}
+	if err != nil {
+		nc.refresh = nil
+		nc.pongs = nc.pongs[:len(nc.pongs)-1]
+		nc.mu.Unlock()
+		return err
+	}
+	nc.mu.Unlock()
+
+	select {
+	case _, ok := <-r.pong:
+		if !ok {
+			return ErrDisconnected
+		}
+		if !r.ack {
+			return ErrJWTRefreshUnconfirmed
+		}
+		return nil
+	case <-ctx.Done():
+		// Leave the waiter in place so its PONG cannot complete the next operation.
+		return ctx.Err()
+	}
+}
